@@ -1,3 +1,4 @@
+import { readFile, writeFile } from "node:fs/promises"
 import type { Plugin } from "@opencode-ai/plugin"
 import { tool } from "@opencode-ai/plugin"
 import { z } from "zod"
@@ -35,6 +36,8 @@ type PriceConfig = {
   currency?: string
   default?: ModelPrices
   models?: Record<string, ModelPrices>
+  /** Цены по подстроке имени модели (без учёта регистра), формат из V2-конфигов: modelPrices */
+  modelPrices?: Record<string, ModelPrices>
 } & ModelPrices
 
 const ZERO: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
@@ -61,6 +64,8 @@ function extractFilePath(part: any): string | undefined {
   const candidates = [
     part?.state?.input?.filePath,
     part?.state?.input?.path,
+    part?.input?.filePath,
+    part?.input?.path,
     part?.state?.metadata?.filepath,
     part?.state?.metadata?.filePath,
     part?.state?.metadata?.path,
@@ -76,7 +81,7 @@ function isUserCommandNoise(text: string): boolean {
   return text.trim().length === 0
 }
 
-/** Цена для конкретной модели: точное "provider/model" → "model" → "*" → default. */
+/** Цена для конкретной модели: точное "provider/model" → "model" → подстрока modelPrices → "*" → default. */
 function priceFor(
   config: PriceConfig,
   providerID: string,
@@ -85,6 +90,12 @@ function priceFor(
   const models = config.models ?? {}
   const direct = models[`${providerID}/${modelID}`] ?? models[modelID]
   if (direct) return direct
+  // Сопоставление по вхождению ключа в имя модели, без учёта регистра (формат modelPrices)
+  const table = config.modelPrices ?? {}
+  const lower = `${providerID}/${modelID}`.toLowerCase()
+  for (const [key, prices] of Object.entries(table)) {
+    if (lower.includes(key.toLowerCase())) return prices
+  }
   return models["*"] ?? config.default
 }
 
@@ -110,8 +121,29 @@ async function collectStats(
     path: { id: sessionID },
     query: { directory },
   })
-  const messages: Array<{ info: any; parts: any[] }> = res.data ?? res
-  return computeStats(messages)
+  const raw: any[] = res.data ?? res
+  return computeStats(normalizeMessages(raw))
+}
+
+/**
+ * Приводит историю сессии к единой форме {info, parts}.
+ * - V1 (opencode 1.x): [{info: {role, tokens, providerID, modelID}, parts: [...]}]
+ * - V2 (opencode 2.x): плоские сообщения {type: "assistant"|"user", content: [...], tokens, model, text}
+ */
+function normalizeMessages(raw: any[]): Array<{ info: any; parts: any[] }> {
+  return (raw ?? []).map((entry) => {
+    if (Array.isArray(entry)) return { info: entry[0], parts: entry[1] ?? [] }
+    if (entry && typeof entry === "object" && ("info" in entry || "parts" in entry)) {
+      return { info: entry.info ?? entry, parts: entry.parts ?? [] }
+    }
+    // V2-плоское сообщение
+    const info =
+      entry && typeof entry === "object" && !("content" in entry) && !("type" in entry)
+        ? entry
+        : { ...entry, role: entry?.type ?? entry?.role }
+    const parts = Array.isArray(entry?.content) ? entry.content : entry?.parts ?? []
+    return { info, parts }
+  })
 }
 
 /** V2: история сессии через ctx.session.context. */
@@ -119,10 +151,7 @@ async function collectStatsV2(ctx: any, sessionID: string): Promise<SessionStats
   const res = await ctx.session.context({ sessionID })
   const raw = res?.messages ?? res?.data ?? res
   const list = Array.isArray(raw) ? raw : raw?.messages ?? []
-  const messages: Array<{ info: any; parts: any[] }> = list.map((m: any) =>
-    Array.isArray(m) ? { info: m[0], parts: m[1] ?? [] } : { info: m.info ?? m, parts: m.parts ?? [] },
-  )
-  return computeStats(messages)
+  return computeStats(normalizeMessages(list))
 }
 
 function computeStats(messages: Array<{ info: any; parts: any[] }>): SessionStats {
@@ -139,7 +168,11 @@ function computeStats(messages: Array<{ info: any; parts: any[] }>): SessionStat
 
   for (const { info, parts } of messages) {
     stats.messages++
-    if (info?.role === "assistant" && info?.tokens) {
+    const role = String(info?.role ?? info?.type ?? "")
+    const isAssistant = role === "assistant"
+    const isUser = role === "user"
+
+    if (isAssistant && info?.tokens) {
       const t = info.tokens
       stats.tokens.input += t.input ?? 0
       stats.tokens.output += t.output ?? 0
@@ -147,8 +180,17 @@ function computeStats(messages: Array<{ info: any; parts: any[] }>): SessionStat
       stats.tokens.cacheRead += t.cache?.read ?? 0
       stats.tokens.cacheWrite += t.cache?.write ?? 0
 
-      const providerID = String(info.providerID ?? "unknown")
-      const modelID = String(info.modelID ?? "unknown")
+      // V1: info.providerID/modelID; V2: info.model = {providerID, modelID|id} или строка
+      const modelObj = info.model
+      const providerID = String(
+        info.providerID ?? (modelObj && typeof modelObj === "object" ? modelObj.providerID : "") ?? "unknown",
+      )
+      const modelID = String(
+        info.modelID ??
+          (modelObj && typeof modelObj === "object" ? modelObj.modelID ?? modelObj.id : "") ??
+          (typeof modelObj === "string" ? modelObj : "") ??
+          "unknown",
+      )
       const key = `${providerID}/${modelID}`
       let usage = byModel.get(key)
       if (!usage) {
@@ -161,20 +203,27 @@ function computeStats(messages: Array<{ info: any; parts: any[] }>): SessionStat
       usage.cacheRead += t.cache?.read ?? 0
       usage.cacheWrite += t.cache?.write ?? 0
     }
-    if (info?.role === "user") {
+    if (isUser) {
       stats.turns++
+      let found = false
       for (const part of parts ?? []) {
         if (part?.type === "text" && typeof part.text === "string") {
           if (!isUserCommandNoise(part.text)) {
             stats.prompts.push(truncate(part.text, 120))
+            found = true
           }
         }
       }
+      // V2: текст user-сообщения лежит в info.text (payload.text), а content — в parts
+      const topText = typeof info?.text === "string" ? info.text : typeof info?.payload?.text === "string" ? info.payload.text : ""
+      if (!found && !isUserCommandNoise(topText)) {
+        stats.prompts.push(truncate(topText, 120))
+      }
     }
-    if (info?.role === "user") continue
+    if (isUser) continue
     for (const part of parts ?? []) {
       if (part?.type !== "tool") continue
-      const name = String(part.tool ?? part.state?.tool ?? "unknown")
+      const name = String(part.tool ?? part.name ?? part.state?.tool ?? "unknown")
       stats.tools[name] = (stats.tools[name] ?? 0) + 1
       const file = extractFilePath(part)
       if (file) stats.files.add(file)
@@ -304,14 +353,14 @@ async function readPriceConfig(inline?: any): Promise<PriceConfig> {
     const rootDir = new URL("../", import.meta.url).pathname
     for (const dir of [srcDir, rootDir]) {
       try {
-        fileConfig = JSON.parse(await Bun.file(dir + "chat-cost.json").text())
+        fileConfig = JSON.parse(await readFile(dir + "chat-cost.json", "utf8"))
         break
       } catch {
         // нет в этом каталоге — пробуем следующий
       }
     }
   } catch {
-    // Bun недоступен — цены только из options или не заданы
+    // цены только из options или не заданы
   }
   // Старый плоский формат {inputPrice, ...} = цены по умолчанию для всех моделей
   const legacy: ModelPrices = {
@@ -324,9 +373,11 @@ async function readPriceConfig(inline?: any): Promise<PriceConfig> {
     currency: fileConfig.currency,
     default: { ...legacy, ...(fileConfig.default ?? {}) },
     models: fileConfig.models ?? {},
+    modelPrices: fileConfig.modelPrices ?? {},
     ...flatPrices(inline),
   }
   if (inline?.currency) config.currency = inline.currency
+  if (inline?.modelPrices) config.modelPrices = { ...config.modelPrices, ...inline.modelPrices }
   return config
 }
 
@@ -343,7 +394,8 @@ async function priceFileCandidates(): Promise<string[]> {
   const candidates = [rootDir + "chat-cost.json", srcDir + "chat-cost.json"]
   for (const c of candidates) {
     try {
-      if (await Bun.file(c).exists()) return [c]
+      await readFile(c, "utf8")
+      return [c]
     } catch {}
   }
   return [candidates[0]]
@@ -369,7 +421,7 @@ async function savePrices(args: {
   const files = await priceFileCandidates()
   let config: any = {}
   try {
-    config = JSON.parse(await Bun.file(files[0]).text())
+    config = JSON.parse(await readFile(files[0], "utf8"))
   } catch {
     config = {}
   }
@@ -386,7 +438,7 @@ async function savePrices(args: {
   if (args.cacheReadPrice != null) entry.cacheReadPrice = args.cacheReadPrice
   if (args.cacheWritePrice != null) entry.cacheWritePrice = args.cacheWritePrice
   config.models[args.model] = entry
-  await Bun.write(files[0], JSON.stringify(config, null, 2) + "\n")
+  await writeFile(files[0], JSON.stringify(config, null, 2) + "\n", "utf8")
   return `Цены для ${args.model} сохранены в ${files[0]}. Вызови chat_cost заново и покажи обновлённый отчёт.`
 }
 
